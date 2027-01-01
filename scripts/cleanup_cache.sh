@@ -35,7 +35,9 @@ path_contains() {
 collapse_cleanup_candidates() {
 	local path normalized
 	local skip
-	local i
+	local i n
+	local -a paths=()
+	local -a normalized_paths=()
 	local -a collapsed=()
 	local -a normalized_collapsed=()
 
@@ -54,7 +56,25 @@ collapse_cleanup_candidates() {
 			continue
 		fi
 
-		normalized=$(normalize_path "$path")
+		paths+=("$path")
+	done
+
+	# One realpath for the whole list: the widget estimates every minute, and a
+	# process per candidate was hundreds of them. NUL-separated, so a newline in
+	# a name cannot shift the pairing; a short answer falls back to one by one.
+	if [[ "${#paths[@]}" -gt 0 ]]; then
+		mapfile -d '' -t normalized_paths < <(realpath -msz -- "${paths[@]}" 2>/dev/null)
+		if [[ "${#normalized_paths[@]}" -ne "${#paths[@]}" ]]; then
+			normalized_paths=()
+			for path in "${paths[@]}"; do
+				normalized_paths+=("$(normalize_path "$path")")
+			done
+		fi
+	fi
+
+	for n in "${!paths[@]}"; do
+		path=${paths[$n]}
+		normalized=${normalized_paths[$n]}
 		skip=false
 
 		for i in "${!normalized_collapsed[@]}"; do
@@ -170,27 +190,40 @@ docker_storage_bytes() {
 uv_reclaimable_archive_bytes() {
 	local cache_dir="${UV_CACHE_DIR:-$HOME/.cache/uv}"
 	local archive_dir="$cache_dir/archive-v0"
+	local entry
+	local -a others=()
 
 	if [[ ! -d "$archive_dir" ]]; then
 		echo 0
 		return 0
 	fi
 
-	# Two passes rather than one with %p: a link count has to be compared against
-	# links found anywhere in the cache, and counting paths instead of parsing them
-	# keeps filenames with spaces or newlines out of the arithmetic.
-	awk '
-		NR == FNR { seen[$1]++; next }
-		{ nlink[$1] = $2; blocks[$1] = $3 }
+	# Everything in the cache beside archive-v0, so the two finds below cover each
+	# file once. This cache held 1.4 million files on the development machine, and
+	# walking the whole of it as well as archive-v0 was the slowest single step of
+	# the widget's estimate.
+	for entry in "$cache_dir"/* "$cache_dir"/.[!.]* "$cache_dir"/..?*; do
+		[[ -e "$entry" && "$entry" != "$archive_dir" ]] && others+=("$entry")
+	done
+
+	# A link count has to be compared against links found anywhere in the cache.
+	# Lines carry no path, which keeps filenames with spaces or newlines out of the
+	# arithmetic. A file with one link needs no lookup: its only link is right here.
+	{
+		find "$archive_dir" -type f -printf 'a %n %b %i\n' 2>/dev/null || true
+		if [[ "${#others[@]}" -gt 0 ]]; then
+			find "${others[@]}" -type f -links +1 -printf 'o %i\n' 2>/dev/null || true
+		fi
+	} | awk '
+		$1 == "o" { seen[$2]++; next }
+		$2 == 1 { total += $3; next }
+		{ seen[$4]++; nlink[$4] = $2; blocks[$4] = $3 }
 		END {
 			for (i in nlink)
 				if (seen[i] >= nlink[i]) total += blocks[i]
 			printf "%d\n", total * 512
 		}
-	' \
-		<(find "$cache_dir" -type f -printf '%i\n' 2>/dev/null) \
-		<(find "$archive_dir" -type f -printf '%i %n %b\n' 2>/dev/null) \
-		2>/dev/null || echo 0
+	' 2>/dev/null || echo 0
 }
 
 mark_cleanup_performed() {
@@ -230,19 +263,28 @@ append_cleanup_candidates() {
 # exists by definition, so the -e check already excludes it.
 collect_orphan_claude_projects() {
 	local projects_dir="$HOME/.claude/projects"
-	local dir newest cwd
+	local dir file newest cwd
 
 	[[ -d "$projects_dir" ]] || return 0
 
 	for dir in "$projects_dir"/*/; do
 		[[ -d "$dir" ]] || continue
 
-		# `|| true` on every pipeline here: set -o pipefail turns an empty grep,
-		# a glob that matches nothing, or head's SIGPIPE into a fatal error.
-		newest=$(ls -1t "$dir"*.jsonl 2>/dev/null | head -1 || true)
+		# Shell builtins rather than `ls -t | head` and `grep | head | cut`: there
+		# is a folder per project, and the widget runs this every minute.
+		newest=""
+		for file in "$dir"*.jsonl; do
+			[[ -e "$file" ]] || continue
+			[[ -z "$newest" || "$file" -nt "$newest" ]] && newest="$file"
+		done
 		[[ -n "$newest" ]] || continue
 
-		cwd=$(grep -o -m1 '"cwd":"[^"]*"' "$newest" 2>/dev/null | head -1 | cut -d'"' -f4 || true)
+		# -m1 stops at the first matching line, which can hold several matches.
+		# `|| true`: a transcript that records no directory is not an error.
+		cwd=$(grep -o -m1 '"cwd":"[^"]*"' "$newest" 2>/dev/null || true)
+		cwd=${cwd%%$'\n'*}
+		cwd=${cwd#'"cwd":"'}
+		cwd=${cwd%'"'}
 		[[ -n "$cwd" ]] || continue
 		[[ -e "$cwd" ]] && continue
 
@@ -384,12 +426,18 @@ PY
 # process is executing from. A cursor-agent started before an update keeps
 # running out of its old directory, so the launcher symlink alone does not
 # account for every version still in use.
+#
+# Fails when no executable could be read at all: this shell always has one, so
+# that is a failed read, and the caller must not take it for "none in use".
 cursor_agent_versions_in_use() {
 	local versions_dir="$1"
-	local proc exe rest
+	local exe rest
+	local -a exes=()
 
-	for proc in /proc/[0-9]*; do
-		exe=$(readlink "$proc/exe" 2>/dev/null) || continue
+	mapfile -t exes < <(running_process_exes)
+	[[ "${#exes[@]}" -gt 0 ]] || return 1
+
+	for exe in "${exes[@]}"; do
 		case "$exe" in
 			"$versions_dir"/*)
 				rest=${exe#"$versions_dir"/}
@@ -421,8 +469,7 @@ cursor_agent_versions_in_use() {
 collect_stale_cursor_agent_versions() {
 	local versions_dir="$HOME/.local/share/cursor-agent/versions"
 	local launcher="$HOME/.local/bin/cursor-agent"
-	local live="" target dir name
-	local -a in_use=()
+	local live="" target dir name in_use
 	local -a candidates=()
 
 	[[ -d "$versions_dir" ]] || return 0
@@ -439,7 +486,7 @@ collect_stale_cursor_agent_versions() {
 	esac
 	[[ -n "$live" ]] || return 0
 
-	mapfile -t in_use < <(cursor_agent_versions_in_use "$versions_dir")
+	in_use=$(cursor_agent_versions_in_use "$versions_dir") || return 0
 
 	# Both globs: `*/` skips a leading dot, `.[!.]*/` picks up the staging
 	# directories and skips `.` and `..`. A glob that matches nothing stays
@@ -450,11 +497,7 @@ collect_stale_cursor_agent_versions() {
 		[[ -d "$dir" ]] || continue
 		name=$(basename "$dir")
 		[[ "$name" == "$live" ]] && continue
-		# `|| true`: grep finding nothing is not an error here.
-		if [[ "${#in_use[@]}" -gt 0 ]] \
-			&& printf '%s\n' "${in_use[@]}" | grep -qxF "$name"; then
-			continue
-		fi
+		[[ $'\n'"$in_use"$'\n' == *$'\n'"$name"$'\n'* ]] && continue
 		# A staging directory an install is still writing is a day's grace away
 		# from being listed; a superseded version needs no such wait.
 		if [[ "$name" == .* ]] \
@@ -474,13 +517,17 @@ collect_stale_cursor_agent_versions() {
 # emulator when none existed. A basename match on the real binary cannot be
 # fooled that way.
 #
-# readlink fails for processes owned by another user; those are not ours and
-# cannot be holding our AVD open, so skipping them is correct.
+# Processes owned by another user cannot be read; those are not ours and cannot
+# be holding our AVD open, so skipping them is correct. Reading none at all is a
+# failed read, and counts as running so that nothing is offered.
 android_emulator_running() {
-	local proc exe
+	local exe
+	local -a exes=()
 
-	for proc in /proc/[0-9]*; do
-		exe=$(readlink "$proc/exe" 2>/dev/null) || continue
+	mapfile -t exes < <(running_process_exes)
+	[[ "${#exes[@]}" -gt 0 ]] || return 0
+
+	for exe in "${exes[@]}"; do
 		case "${exe##*/}" in
 			qemu-system-*|emulator|emulator64-*) return 0 ;;
 		esac
@@ -941,17 +988,19 @@ collect_stale_claude_worktrees() {
 # directory must be called target and hold a tag that says cargo made it.
 #
 # Sections 31 and 47 both start here, so neither can reach outside a Cargo build.
+#
+# The search stops at each build it finds, and skips the large trees that cannot
+# hold one. This runs from the widget's estimate every minute.
 collect_cargo_target_dirs() {
 	local github_dir="$HOME/Documents/GitHub"
-	local tag
 
 	[[ -d "$github_dir" ]] || return 0
 
-	while IFS= read -r tag; do
-		grep -qxF '# This file is a cache directory tag created by cargo.' "$tag" 2>/dev/null || continue
-		printf '%s\n' "${tag%/CACHEDIR.TAG}"
-	done < <(find "$github_dir" \( -name node_modules -o -name .git \) -prune \
-		-o -type f -path '*/target/CACHEDIR.TAG' -print 2>/dev/null)
+	find "$github_dir" -type d \( \
+		\( -name node_modules -o -name .git -o -name .venv \) -prune \
+		-o -name target \
+		-exec grep -qsxF '# This file is a cache directory tag created by cargo.' '{}/CACHEDIR.TAG' \; \
+		-print -prune \) 2>/dev/null || true
 }
 
 # The deps/ and incremental/ directories of every Cargo build, one per line.
@@ -982,30 +1031,50 @@ cargo_target_is_idle() {
 	[[ -z "$recent" ]]
 }
 
+# Every running process's working directory and executable, one per line.
+#
+# Prints nothing unless both could be read: this shell always has each, so an
+# empty answer to either means that read failed.
+running_process_paths() {
+	local cwds exes
+
+	cwds=$(running_process_cwds)
+	exes=$(running_process_exes)
+	[[ -n "$cwds" && -n "$exes" ]] || return 0
+	printf '%s\n%s\n' "$cwds" "$exes"
+}
+
 # True when a process runs a binary from the build directory or sits inside it.
 #
 # Running a program does not touch its mtime, so the idle check cannot see one
-# that was built long ago and is open now. Fails closed, like the cwd check it
-# shares: this shell always has an executable, so reading none means the read
-# failed.
+# that was built long ago and is open now.
+#
+# Extra arguments are an already-read running_process_paths list, for a caller
+# testing many builds; without them /proc is read now, which is what the check
+# right before a deletion needs. Fails closed when nothing could be read.
 cargo_target_in_use() {
 	local target="$1"
-	local -a exes=()
+	shift
+	local -a paths=("$@")
 
-	path_has_running_process "$target" && return 0
-	mapfile -t exes < <(running_process_exes)
-	[[ "${#exes[@]}" -gt 0 ]] || return 0
-	path_has_running_process "$target" "${exes[@]}"
+	[[ "${#paths[@]}" -gt 0 ]] || mapfile -t paths < <(running_process_paths)
+	[[ "${#paths[@]}" -gt 0 ]] || return 0
+	path_has_running_process "$target" "${paths[@]}"
 }
 
 # Whole Cargo build directories that have gone unused, one path per line.
 collect_idle_cargo_targets() {
 	local days="${CARGO_TARGET_IDLE_DAYS:-30}"
 	local target
+	local -a paths=()
+
+	# Read once and reused for every build below.
+	mapfile -t paths < <(running_process_paths)
+	[[ "${#paths[@]}" -gt 0 ]] || return 0
 
 	while IFS= read -r target; do
 		cargo_target_is_idle "$target" "$days" || continue
-		cargo_target_in_use "$target" && continue
+		cargo_target_in_use "$target" "${paths[@]}" && continue
 		printf '%s\n' "$target"
 	done < <(collect_cargo_target_dirs)
 }
@@ -1040,6 +1109,28 @@ copilot_versions_newest_first() {
 	done | sort -V -r
 }
 
+# The workspaceStorage entries whose project no longer exists, NUL-separated.
+#
+# The same test clean_workspace_storage makes one entry at a time, in a single
+# python: the widget estimates every minute, and one python per entry was most
+# of what gathering the candidates cost. An entry that records no project, or
+# whose workspace.json cannot be read, counts as orphaned there and here.
+orphaned_workspace_entries() {
+	python3 - "$1" 2>/dev/null <<'PY' || true
+import glob, json, os, sys
+for entry in sorted(glob.glob(glob.escape(sys.argv[1]) + "/*/")):
+    try:
+        with open(entry + "workspace.json") as f:
+            d = json.load(f)
+        ws = d.get("folder", "").replace("file://", "") or d.get("workspace", "")
+        gone = not (os.path.isdir(ws) or os.path.isfile(ws))
+    except Exception:
+        gone = True
+    if gone:
+        sys.stdout.buffer.write(os.fsencode(entry) + b"\0")
+PY
+}
+
 gather_cleanup_estimate_candidates() {
 	local PUPPETEER_DIR="$HOME/.cache/puppeteer/chrome"
 	local PUPPETEER_HEADLESS_DIR="$HOME/.cache/puppeteer/chrome-headless-shell"
@@ -1057,7 +1148,6 @@ gather_cleanup_estimate_candidates() {
 	local GHCUP_GHC_DIR="$HOME/.ghcup/ghc"
 	local GHCUP_HLS_DIR="$HOME/.ghcup/hls"
 	local MPBARBOSA_BACKUPS_DIR="$HOME/Documents/GitHub/mpbarbosa.com/.backups"
-	local ws
 	local d
 	local f
 	local orphan
@@ -1174,19 +1264,9 @@ gather_cleanup_estimate_candidates() {
 	fi
 
 	if [[ -d "$WS_STORAGE" ]]; then
-		for d in "$WS_STORAGE"/*/; do
-			ws=$(python3 -c "
-import json
-try:
-    d = json.load(open('$d/workspace.json'))
-    print(d.get('folder','').replace('file://','') or d.get('workspace',''))
-except Exception:
-    print('')
-" 2>/dev/null)
-			if [[ -z "$ws" ]] || { [[ ! -d "$ws" ]] && [[ ! -f "$ws" ]]; }; then
-				append_cleanup_candidates "$d"
-			fi
-		done
+		while IFS= read -r -d '' d; do
+			append_cleanup_candidates "$d"
+		done < <(orphaned_workspace_entries "$WS_STORAGE")
 
 		while IFS= read -r -d '' f; do
 			append_cleanup_candidates "$f"
@@ -1194,19 +1274,9 @@ except Exception:
 	fi
 
 	if [[ -d "$WS_STORAGE_INSIDERS" ]]; then
-		for d in "$WS_STORAGE_INSIDERS"/*/; do
-			ws=$(python3 -c "
-import json
-try:
-    d = json.load(open('$d/workspace.json'))
-    print(d.get('folder','').replace('file://','') or d.get('workspace',''))
-except Exception:
-    print('')
-" 2>/dev/null)
-			if [[ -z "$ws" ]] || { [[ ! -d "$ws" ]] && [[ ! -f "$ws" ]]; }; then
-				append_cleanup_candidates "$d"
-			fi
-		done
+		while IFS= read -r -d '' d; do
+			append_cleanup_candidates "$d"
+		done < <(orphaned_workspace_entries "$WS_STORAGE_INSIDERS")
 
 		while IFS= read -r -d '' f; do
 			append_cleanup_candidates "$f"
@@ -1225,7 +1295,7 @@ except Exception:
 				-not -name "node_modules" -printf "%T@\n" 2>/dev/null \
 				| sort -rn | head -1)
 			[[ -z "$last" ]] && continue
-			age=$(python3 -c "import time; print(int((time.time() - ${last}) / 86400))" 2>/dev/null)
+			age=$(( (EPOCHSECONDS - ${last%%.*}) / 86400 ))
 			if [[ "$age" -ge "$STALE_DAYS" ]]; then
 				append_cleanup_candidates "$nm"
 			fi
@@ -1309,7 +1379,12 @@ except Exception:
 }
 
 emit_total_deletion_estimate_json() {
-	local estimated_bytes docker_bytes uv_bytes snap_bytes
+	local estimated_bytes docker_bytes uv_bytes snap_bytes uv_fd
+
+	# Started first and read at the end: this walk is most of the estimate's time,
+	# and nothing below depends on it.
+	exec {uv_fd}< <(uv_reclaimable_archive_bytes)
+
 	gather_cleanup_estimate_candidates
 	estimated_bytes=$(estimate_deletion_bytes "${cleanup_candidates[@]}")
 
@@ -1323,7 +1398,8 @@ emit_total_deletion_estimate_json() {
 	# Same shape as Docker: what a uv cache eviction frees cannot be read off a
 	# path, because du charges the cache for blocks the installed virtualenvs keep
 	# alive. Section 43 offers this for deletion, so it belongs in the total.
-	uv_bytes=$(uv_reclaimable_archive_bytes)
+	IFS= read -r uv_bytes <&"$uv_fd" || uv_bytes=0
+	exec {uv_fd}<&-
 	(( estimated_bytes += uv_bytes )) || true
 
 	# Disabled snap revisions are root-only files, which the du route refuses as
