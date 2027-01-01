@@ -1109,25 +1109,49 @@ copilot_versions_newest_first() {
 	done | sort -V -r
 }
 
-# The workspaceStorage entries whose project no longer exists, NUL-separated.
+# The workspaceStorage entries whose project no longer exists, as NUL-separated
+# pairs: the entry, then the project it records (empty when it records none).
 #
-# The same test clean_workspace_storage makes one entry at a time, in a single
-# python: the widget estimates every minute, and one python per entry was most
-# of what gathering the candidates cost. An entry that records no project, or
-# whose workspace.json cannot be read, counts as orphaned there and here.
+# Sections 19, 20 and 37 and the estimate all ask here, so what is counted and
+# what is deleted cannot disagree. One python for the whole folder, because the
+# widget estimates every minute.
+#
+# workspace.json records a URI, not a path: "file:///home/me/a%20b" under
+# "folder", or a .code-workspace file under "workspace". Both have to be decoded
+# before looking on disk. Comparing them as text read every project with a space
+# or an accent in its path, and every .code-workspace, as gone.
+#
+# A project that is not on this machine (vscode-remote://, vscode-vfs://, a file
+# share) cannot be checked from here, so its entry is never listed. One that
+# records no project, or whose workspace.json cannot be read, is: nothing can
+# reopen it.
 orphaned_workspace_entries() {
 	python3 - "$1" 2>/dev/null <<'PY' || true
-import glob, json, os, sys
-for entry in sorted(glob.glob(glob.escape(sys.argv[1]) + "/*/")):
+import glob, json, os, re, sys
+from urllib.parse import unquote
+
+def recorded_project(entry):
     try:
-        with open(entry + "workspace.json") as f:
+        with open(entry + "workspace.json", encoding="utf-8") as f:
             d = json.load(f)
-        ws = d.get("folder", "").replace("file://", "") or d.get("workspace", "")
-        gone = not (os.path.isdir(ws) or os.path.isfile(ws))
+        uri = d.get("folder") or d.get("workspace") or ""
+        return uri if isinstance(uri, str) else ""
     except Exception:
-        gone = True
-    if gone:
-        sys.stdout.buffer.write(os.fsencode(entry) + b"\0")
+        return ""
+
+def project_path(uri):
+    """The local path a URI names, or None when it is not on this machine."""
+    if uri.startswith("file:///"):
+        return unquote(uri[len("file://"):], errors="surrogateescape")
+    if re.match(r"[A-Za-z][A-Za-z0-9+.-]*://", uri):
+        return None
+    return uri
+
+for entry in sorted(glob.glob(glob.escape(sys.argv[1]) + "/*/")):
+    path = project_path(recorded_project(entry))
+    if path is None or "\0" in path or os.path.exists(path):
+        continue
+    sys.stdout.buffer.write(os.fsencode(entry) + b"\0" + path.encode("utf-8", "surrogateescape") + b"\0")
 PY
 }
 
@@ -1139,6 +1163,7 @@ gather_cleanup_estimate_candidates() {
 	local COPILOT_SESSIONS_DIR="$HOME/.copilot/session-state"
 	local SESSIONS_KEEP=5
 	local EXT_DIR="$HOME/.vscode/extensions"
+	local ws
 	local WS_STORAGE="$HOME/.config/Code/User/workspaceStorage"
 	local WS_STORAGE_INSIDERS="$HOME/.config/Code - Insiders/User/workspaceStorage"
 	local NVM_NODE_DIR="$HOME/.nvm/versions/node"
@@ -1264,7 +1289,7 @@ gather_cleanup_estimate_candidates() {
 	fi
 
 	if [[ -d "$WS_STORAGE" ]]; then
-		while IFS= read -r -d '' d; do
+		while IFS= read -r -d '' d && IFS= read -r -d '' ws; do
 			append_cleanup_candidates "$d"
 		done < <(orphaned_workspace_entries "$WS_STORAGE")
 
@@ -1274,7 +1299,7 @@ gather_cleanup_estimate_candidates() {
 	fi
 
 	if [[ -d "$WS_STORAGE_INSIDERS" ]]; then
-		while IFS= read -r -d '' d; do
+		while IFS= read -r -d '' d && IFS= read -r -d '' ws; do
 			append_cleanup_candidates "$d"
 		done < <(orphaned_workspace_entries "$WS_STORAGE_INSIDERS")
 
@@ -1562,36 +1587,20 @@ delete_folder() {
 	fi
 }
 
-# Reads the project path a workspaceStorage entry records in its workspace.json.
-# The entry's own path is passed as argv rather than interpolated into the
-# program text. In practice that path is $HOME plus a hex name, so this is
-# hardening rather than a fix: it only matters if $HOME holds a quote or a
-# backslash, which would otherwise end the python string mid-program.
-workspace_folder_of() {
-	python3 -c "
-import json, sys
-try:
-    d = json.load(open(sys.argv[1] + '/workspace.json'))
-    print(d.get('folder', '').replace('file://', '') or d.get('workspace', ''))
-except Exception:
-    print('')
-" "${1%/}" 2>/dev/null || true
-}
-
 # VS Code, VS Code Insiders and Cursor are the same editor, so one
 # workspaceStorage layout serves all three: an entry per workspace, each
 # recording its project path, plus state.vscdb.backup files SQLite leaves
 # behind. Sections 19, 20 and 37 are this function with a different path.
 #
-# An entry is orphaned when the project path it records no longer exists. A
-# missing or unreadable workspace.json counts as orphaned too: the entry then
-# names no project at all, so nothing can ever reopen it.
+# orphaned_workspace_entries decides which entries are orphaned.
 clean_workspace_storage() {
 	local label="$1"
 	local ws_storage="$2"
 	local d f ws
 	local estimated_bytes estimated_size
+	local i
 	local -a orphans=()
+	local -a orphan_projects=()
 	local -a backups=()
 
 	print_header "$label"
@@ -1601,23 +1610,20 @@ clean_workspace_storage() {
 		return
 	fi
 
-	for d in "$ws_storage"/*/; do
-		# An empty storage dir leaves the glob unexpanded; without this guard the
-		# literal '*/' path reads as an entry naming no project, i.e. an orphan.
-		[[ -d "$d" ]] || continue
-		ws=$(workspace_folder_of "$d")
-		if [[ -z "$ws" ]] || { [[ ! -d "$ws" ]] && [[ ! -f "$ws" ]]; }; then
-			orphans+=("$d")
-		fi
-	done
+	while IFS= read -r -d '' d && IFS= read -r -d '' ws; do
+		orphans+=("$d")
+		orphan_projects+=("$ws")
+	done < <(orphaned_workspace_entries "$ws_storage")
 
 	if [[ "${#orphans[@]}" -eq 0 ]]; then
 		echo -e "  No orphaned workspace entries found."
 	else
 		echo -e "  Orphaned entries (${#orphans[@]}) — project folder no longer exists:"
-		for d in "${orphans[@]}"; do
-			ws=$(workspace_folder_of "$d")
-			echo -e "    - $(basename "$d")  ($(path_size "$d"))  ${ws:-<no workspace.json>}"
+		for i in "${!orphans[@]}"; do
+			d=${orphans[$i]}
+			# printf: a path is data, and echo -e would expand its backslashes.
+			printf '    - %s  (%s)  %s\n' "$(basename "$d")" "$(path_size "$d")" \
+				"${orphan_projects[$i]:-<no project recorded>}"
 		done
 		estimated_bytes=$(estimate_deletion_bytes "${orphans[@]}")
 		estimated_size=$(format_bytes "$estimated_bytes")
