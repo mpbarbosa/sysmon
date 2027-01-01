@@ -276,6 +276,110 @@ collect_stale_cursor_snapshot_temp_packs() {
 		-type f -mtime +1 -print 2>/dev/null || true
 }
 
+# Every running process's executable, one per line.
+#
+# The same single stat over all of /proc as running_process_cwds, and for the
+# same reasons. A binary replaced by an update while it runs reads back with a
+# " (deleted)" suffix, which is dropped so the basename still matches.
+running_process_exes() {
+	stat -c '%N' /proc/[0-9]*/exe 2>/dev/null \
+		| sed -n "s|^'/proc/[0-9]*/exe' -> '\(.*\)'$|\1|p" \
+		| sed 's| (deleted)$||' || true
+}
+
+# Whether Cursor is running: 0 yes, 1 no, 2 could not tell.
+#
+# Matched on the executable, never the command line, for the reason given at
+# android_emulator_running. Cursor ships as an AppImage, so the process shows up
+# both as the AppImage itself and as a binary under its /tmp/.mount_* mount.
+# cursor-agent counts too: whether it shares these stores is not documented, and
+# waiting for it costs nothing.
+#
+# This script's own shell always has an executable, so reading none at all means
+# the read failed. Callers must treat 2 like 0.
+cursor_running_state() {
+	local exe
+	local seen=0
+
+	while IFS= read -r exe; do
+		[[ -n "$exe" ]] || continue
+		seen=1
+		case "$exe" in
+			*/[Cc]ursor|*/[Cc]ursor*.AppImage|*/.mount_[Cc]ursor*/*|*/cursor-agent/versions/*)
+				return 0
+				;;
+		esac
+	done < <(running_process_exes)
+
+	[[ "$seen" -eq 1 ]] || return 2
+	return 1
+}
+
+# True when nothing anywhere in the store was written in the last `days` days.
+# A find that fails has not answered the question, so it counts as not idle.
+cursor_store_is_idle() {
+	local store="$1"
+	local days="$2"
+	local recent
+
+	recent=$(find "$store" -mtime "-$days" -print -quit 2>/dev/null) || return 1
+	[[ -z "$recent" ]]
+}
+
+# Whole Cursor checkpoint stores that have gone unused, one path per line.
+#
+# Section 38 clears the debris inside these stores; this is the history itself,
+# so what it costs is real: the checkpoints for that folder are gone. The folder
+# the store was taken from is not touched.
+#
+# Only directories holding an objects/ directory are listed, so anything Cursor
+# may put beside the stores later is left alone. Nothing is listed while Cursor
+# runs, or when that could not be determined.
+collect_idle_cursor_snapshot_stores() {
+	local stores_dir="$HOME/.config/Cursor/snapshots/stores"
+	local days="${CURSOR_STORE_IDLE_DAYS:-30}"
+	local store
+	local state=0
+
+	[[ -d "$stores_dir" ]] || return 0
+	cursor_running_state || state=$?
+	[[ "$state" -eq 1 ]] || return 0
+
+	for store in "$stores_dir"/*/; do
+		store=${store%/}
+		[[ -d "$store/objects" && ! -L "$store" ]] || continue
+		cursor_store_is_idle "$store" "$days" || continue
+		printf '%s\n' "$store"
+	done
+}
+
+# The top-level names a store covers, busiest first, e.g. "projects, plans".
+#
+# A store is named by an opaque id and records no path, so this is the only clue
+# to which folder it belongs to. The names come from its git index, parsed here
+# because the store is not a repository git would open. Prints nothing for an
+# index it cannot read (version 4 compresses its paths).
+cursor_store_top_names() {
+	python3 - "$1/secondary-index-baseline" 2>/dev/null <<'PY' || true
+import collections, struct, sys
+data = open(sys.argv[1], "rb").read()
+magic, version, count = struct.unpack(">4sII", data[:12])
+if magic != b"DIRC" or version not in (2, 3):
+    sys.exit(1)
+names = collections.Counter()
+pos = 12
+for _ in range(count):
+    flags = struct.unpack(">H", data[pos + 60:pos + 62])[0]
+    start = pos + (64 if flags & 0x4000 else 62)
+    end = data.index(b"\0", start)
+    names[data[start:end].split(b"/")[0].decode("utf-8", "replace")] += 1
+    pos += (end - pos + 8) // 8 * 8
+top = [n for n, _ in names.most_common(4)]
+text = ", ".join(top) + (", ..." if len(names) > 4 else "")
+print("".join(c if c.isprintable() else "?" for c in text))
+PY
+}
+
 # Version directories under ~/.local/share/cursor-agent/versions that a live
 # process is executing from. A cursor-agent started before an update keeps
 # running out of its old directory, so the launcher symlink alone does not
@@ -885,6 +989,7 @@ gather_cleanup_estimate_candidates() {
 	local last
 	local age
 	local temp_pack
+	local cursor_store
 	local avd_snapshots
 	local agent_version
 	local uv_bucket
@@ -1089,6 +1194,11 @@ except Exception:
 		[[ -n "$temp_pack" ]] && append_cleanup_candidates "$temp_pack"
 	done < <(collect_stale_cursor_snapshot_temp_packs)
 
+	# May contain temp packs listed just above; the estimate collapses nested paths.
+	while IFS= read -r cursor_store; do
+		[[ -n "$cursor_store" ]] && append_cleanup_candidates "$cursor_store"
+	done < <(collect_idle_cursor_snapshot_stores)
+
 	while IFS= read -r avd_snapshots; do
 		[[ -n "$avd_snapshots" ]] && append_cleanup_candidates "$avd_snapshots"
 	done < <(collect_avd_quickboot_snapshots)
@@ -1141,7 +1251,7 @@ emit_total_deletion_estimate_json() {
 	printf '{"bytes":%s,"formatted":"%s"}\n' "$estimated_bytes" "$(format_bytes "$estimated_bytes")"
 }
 
-# The walkthrough below is 45 sections of top-level code in file order, each
+# The walkthrough below is 46 sections of top-level code in file order, each
 # opened by a `# ── <n>. <title> ──` comment. --only runs one of them and
 # nothing else, by reading those markers out of this file and sourcing just the
 # lines between the match and the next marker.
@@ -1155,7 +1265,7 @@ emit_total_deletion_estimate_json() {
 # that leans on a variable an earlier section set works in the full run and
 # dies under --only on `unbound variable`. TWO DID when this was added: 28 read
 # 27's GHCUP_GHC_DIR and 31 read 24's GITHUB_DIR, and both now default their
-# own. Reading the sections did not find that -- running all 45 in isolation
+# own. Reading the sections did not find that -- running all 46 in isolation
 # did, which is the check to repeat after adding one.
 SELF="${BASH_SOURCE[0]}"
 SECTION_MARKER='^# ── [0-9]+\. '
@@ -1962,7 +2072,7 @@ else
 			for v in "${old_versions[@]}"; do
 				# Measured before the removal, and the status checked after it.
 				# Unguarded, a refused sudo took the whole walkthrough down with
-				# it under set -e: this is section 26 of 45, and a run that could
+				# it under set -e: this is section 26 of 46, and a run that could
 				# not elevate here never reached the nineteen sections after it,
 				# with nothing on screen to say why.
 				aws_version_bytes=$(estimate_deletion_bytes "$AWS_CLI_DIR/$v")
@@ -2582,6 +2692,75 @@ else
 			echo -e "  ${GREEN}✓ Removed $removed_snaps disabled revision(s) (deletion estimate: $(format_bytes "$snap_bytes"))${RESET}"
 		else
 			echo -e "${YELLOW}  Nothing was removed.${RESET}"
+		fi
+	else
+		echo -e "  Skipped."
+	fi
+fi
+
+# ── 46. Cursor snapshots — idle stores ──────────────────────────────────────
+
+print_header "Cursor snapshots — idle stores"
+
+cursor_state=0
+cursor_running_state || cursor_state=$?
+mapfile -t idle_cursor_stores < <(collect_idle_cursor_snapshot_stores)
+
+if [[ ! -d "$HOME/.config/Cursor/snapshots/stores" ]]; then
+	echo -e "${YELLOW}  Not found, skipping: $HOME/.config/Cursor/snapshots/stores${RESET}"
+elif [[ "$cursor_state" -eq 0 ]]; then
+	echo -e "${YELLOW}  Cursor is running — leaving its snapshot stores alone.${RESET}"
+elif [[ "$cursor_state" -ne 1 ]]; then
+	echo -e "${YELLOW}  Could not read any process's executable from /proc, so a running"
+	echo -e "  Cursor cannot be ruled out. No stores are offered.${RESET}"
+elif [[ "${#idle_cursor_stores[@]}" -eq 0 ]]; then
+	echo -e "  No idle snapshot stores found."
+else
+	echo -e "  Snapshot stores (${#idle_cursor_stores[@]}) not written to in ${CURSOR_STORE_IDLE_DAYS:-30} days:"
+	for d in "${idle_cursor_stores[@]}"; do
+		store_names=$(cursor_store_top_names "$d")
+		store_written=$(date -d "@$(stat -c %Y "$d" 2>/dev/null || echo 0)" +%Y-%m-%d 2>/dev/null || echo unknown)
+		echo -e "    - $(basename "$d")  ($(path_size "$d"), last written $store_written)"
+		# printf: a folder name is data, and echo -e would expand its backslashes.
+		printf '        holds: %s\n' "${store_names:-unknown}"
+	done
+	estimated_bytes=$(estimate_deletion_bytes "${idle_cursor_stores[@]}")
+	print_deletion_estimate "$estimated_bytes"
+	echo -e "  Note : these are Cursor's checkpoints, not a cache. Deleting a store"
+	echo -e "         gives up rolling back Cursor's edits in that folder. The folder"
+	echo -e "         itself is not touched. 'holds' lists the folder's top-level"
+	echo -e "         names, since a store does not record which folder it came from."
+
+	if confirm "  Delete idle snapshot stores?"; then
+		removed_stores=0
+		store_bytes=0
+
+		for d in "${idle_cursor_stores[@]}"; do
+			# Asked again right before each deletion: Cursor may have been opened
+			# while the prompt above sat unanswered.
+			cursor_state=0
+			cursor_running_state || cursor_state=$?
+			if [[ "$cursor_state" -ne 1 ]] \
+				|| ! cursor_store_is_idle "$d" "${CURSOR_STORE_IDLE_DAYS:-30}"; then
+				echo -e "${YELLOW}  Changed since the estimate, left alone: $(basename "$d")${RESET}"
+				continue
+			fi
+
+			store_size_bytes=$(estimate_deletion_bytes "$d")
+
+			if rm -rf "$d"; then
+				removed_stores=$(( removed_stores + 1 ))
+				store_bytes=$(( store_bytes + store_size_bytes ))
+			else
+				echo -e "${YELLOW}  Could not delete completely: $d${RESET}"
+			fi
+		done
+
+		if (( removed_stores > 0 )); then
+			record_path_cleanup "$store_bytes"
+			echo -e "  ${GREEN}✓ Deleted $removed_stores snapshot store(s) (deletion estimate: $(format_bytes "$store_bytes"))${RESET}"
+		else
+			echo -e "${YELLOW}  Nothing was deleted.${RESET}"
 		fi
 	else
 		echo -e "  Skipped."
