@@ -933,6 +933,83 @@ collect_stale_claude_worktrees() {
 	done
 }
 
+# Every Cargo build directory under ~/Documents/GitHub, one path per line.
+#
+# The name alone proves nothing: Maven builds into target/ too, and a project is
+# free to keep sources in one. The CACHEDIR.TAG inside is not enough either, as
+# pytest, ruff, mypy and uv all write that file. Cargo signs its own, so the
+# directory must be called target and hold a tag that says cargo made it.
+#
+# Sections 31 and 47 both start here, so neither can reach outside a Cargo build.
+collect_cargo_target_dirs() {
+	local github_dir="$HOME/Documents/GitHub"
+	local tag
+
+	[[ -d "$github_dir" ]] || return 0
+
+	while IFS= read -r tag; do
+		grep -qxF '# This file is a cache directory tag created by cargo.' "$tag" 2>/dev/null || continue
+		printf '%s\n' "${tag%/CACHEDIR.TAG}"
+	done < <(find "$github_dir" \( -name node_modules -o -name .git \) -prune \
+		-o -type f -path '*/target/CACHEDIR.TAG' -print 2>/dev/null)
+}
+
+# The deps/ and incremental/ directories of every Cargo build, one per line.
+#
+# The depths pin the match to target/<profile>/ and target/<triple>/<profile>/,
+# where Cargo puts them, so a build script's own output is not searched.
+collect_cargo_temp_dirs() {
+	local target
+
+	while IFS= read -r target; do
+		find "$target" -mindepth 2 -maxdepth 3 -type d \
+			\( -name deps -o -name incremental \) -print -prune 2>/dev/null || true
+	done < <(collect_cargo_target_dirs)
+}
+
+# True when no file in the build directory was written in the last `days` days.
+#
+# Files only: section 31 deletes directories in here, which refreshes their
+# parents' mtimes and would otherwise hide the rest of the build from section 47
+# for the whole window. A find that fails counts as not idle.
+cargo_target_is_idle() {
+	local target="$1"
+	local days="$2"
+	local recent
+
+	[[ -d "$target" ]] || return 1
+	recent=$(find "$target" -type f -mtime "-$days" -print -quit 2>/dev/null) || return 1
+	[[ -z "$recent" ]]
+}
+
+# True when a process runs a binary from the build directory or sits inside it.
+#
+# Running a program does not touch its mtime, so the idle check cannot see one
+# that was built long ago and is open now. Fails closed, like the cwd check it
+# shares: this shell always has an executable, so reading none means the read
+# failed.
+cargo_target_in_use() {
+	local target="$1"
+	local -a exes=()
+
+	path_has_running_process "$target" && return 0
+	mapfile -t exes < <(running_process_exes)
+	[[ "${#exes[@]}" -gt 0 ]] || return 0
+	path_has_running_process "$target" "${exes[@]}"
+}
+
+# Whole Cargo build directories that have gone unused, one path per line.
+collect_idle_cargo_targets() {
+	local days="${CARGO_TARGET_IDLE_DAYS:-30}"
+	local target
+
+	while IFS= read -r target; do
+		cargo_target_is_idle "$target" "$days" || continue
+		cargo_target_in_use "$target" && continue
+		printf '%s\n' "$target"
+	done < <(collect_cargo_target_dirs)
+}
+
 # Copilot CLI unpacks every update into <root>/pkg/<platform>/<version>/ and
 # never removes the previous one, at about 250 MB a release. Current releases
 # use the XDG cache (~/.cache/copilot/pkg/linux-x64); older ones used
@@ -990,6 +1067,7 @@ gather_cleanup_estimate_candidates() {
 	local age
 	local temp_pack
 	local cursor_store
+	local cargo_target
 	local avd_snapshots
 	local agent_version
 	local uv_bucket
@@ -1215,6 +1293,11 @@ except Exception:
 		[[ -n "$worktree" ]] && append_cleanup_candidates "$worktree"
 	done < <(collect_stale_claude_worktrees)
 
+	# May sit inside a worktree listed just above; the estimate collapses those.
+	while IFS= read -r cargo_target; do
+		[[ -n "$cargo_target" ]] && append_cleanup_candidates "$cargo_target"
+	done < <(collect_idle_cargo_targets)
+
 	if [[ -d "$MPBARBOSA_BACKUPS_DIR" ]]; then
 		mapfile -t backups < <(ls -1t "$MPBARBOSA_BACKUPS_DIR")
 		if [[ "${#backups[@]}" -gt 1 ]]; then
@@ -1251,7 +1334,7 @@ emit_total_deletion_estimate_json() {
 	printf '{"bytes":%s,"formatted":"%s"}\n' "$estimated_bytes" "$(format_bytes "$estimated_bytes")"
 }
 
-# The walkthrough below is 46 sections of top-level code in file order, each
+# The walkthrough below is 47 sections of top-level code in file order, each
 # opened by a `# ── <n>. <title> ──` comment. --only runs one of them and
 # nothing else, by reading those markers out of this file and sourcing just the
 # lines between the match and the next marker.
@@ -1265,7 +1348,7 @@ emit_total_deletion_estimate_json() {
 # that leans on a variable an earlier section set works in the full run and
 # dies under --only on `unbound variable`. TWO DID when this was added: 28 read
 # 27's GHCUP_GHC_DIR and 31 read 24's GITHUB_DIR, and both now default their
-# own. Reading the sections did not find that -- running all 46 in isolation
+# own. Reading the sections did not find that -- running all 47 in isolation
 # did, which is the check to repeat after adding one.
 SELF="${BASH_SOURCE[0]}"
 SECTION_MARKER='^# ── [0-9]+\. '
@@ -2072,7 +2155,7 @@ else
 			for v in "${old_versions[@]}"; do
 				# Measured before the removal, and the status checked after it.
 				# Unguarded, a refused sudo took the whole walkthrough down with
-				# it under set -e: this is section 26 of 46, and a run that could
+				# it under set -e: this is section 26 of 47, and a run that could
 				# not elevate here never reached the nineteen sections after it,
 				# with nothing on screen to say why.
 				aws_version_bytes=$(estimate_deletion_bytes "$AWS_CLI_DIR/$v")
@@ -2268,9 +2351,9 @@ else
 	fi
 fi
 
-# ── 31. Temporary files in GitHub projects ───────────────────────────────────
+# ── 31. Cargo temporary files in GitHub projects ─────────────────────────────
 
-print_header "Temporary files in GitHub projects"
+print_header "Cargo temporary files in GitHub projects"
 
 # Section 24 sets this as well. Defaulted rather than read, so this section
 # stands on its own under --only; the full run still uses 24's value.
@@ -2279,15 +2362,14 @@ GITHUB_DIR="${GITHUB_DIR:-$HOME/Documents/GitHub}"
 if [[ ! -d "$GITHUB_DIR" ]]; then
 	echo -e "${YELLOW}  Not found, skipping: $GITHUB_DIR${RESET}"
 else
-	mapfile -t temp_dirs < <(
-		find "$GITHUB_DIR" -type d \( -name "deps" -o -name "incremental" \) 2>/dev/null
-	)
+	# Only inside a Cargo build. This once matched the two names anywhere under
+	# GITHUB_DIR, which would have offered a project's own deps/ sources too.
+	mapfile -t temp_dirs < <(collect_cargo_temp_dirs)
 
 	if [[ "${#temp_dirs[@]}" -eq 0 ]]; then
-		echo -e "  No temporary directories found."
+		echo -e "  No Cargo temporary directories found."
 	else
 		estimated_bytes=$(estimate_deletion_bytes "${temp_dirs[@]}")
-		estimated_size=$(format_bytes "$estimated_bytes")
 		echo -e "  Found ${#temp_dirs[@]} temporary directories:"
 		for d in "${temp_dirs[@]}"; do
 			echo -e "    - $d  ($(path_size "$d"))"
@@ -2295,11 +2377,24 @@ else
 		print_deletion_estimate "$estimated_bytes"
 
 		if confirm "  Delete all temporary directories?"; then
+			removed_temp_dirs=0
+			temp_dir_bytes=0
 			for d in "${temp_dirs[@]}"; do
-				rm -rf "$d"
+				temp_dir_size_bytes=$(estimate_deletion_bytes "$d")
+				if rm -rf -- "$d"; then
+					removed_temp_dirs=$(( removed_temp_dirs + 1 ))
+					temp_dir_bytes=$(( temp_dir_bytes + temp_dir_size_bytes ))
+				else
+					echo -e "${YELLOW}  Could not delete completely: $d${RESET}"
+				fi
 			done
-			record_path_cleanup "$estimated_bytes"
-			echo -e "  ${GREEN}✓ Deleted ${#temp_dirs[@]} temporary directory(s) (deletion estimate: $estimated_size)${RESET}"
+
+			if (( removed_temp_dirs > 0 )); then
+				record_path_cleanup "$temp_dir_bytes"
+				echo -e "  ${GREEN}✓ Deleted $removed_temp_dirs temporary directory(s) (deletion estimate: $(format_bytes "$temp_dir_bytes"))${RESET}"
+			else
+				echo -e "${YELLOW}  Nothing was deleted.${RESET}"
+			fi
 		else
 			echo -e "  Skipped."
 		fi
@@ -2759,6 +2854,69 @@ else
 		if (( removed_stores > 0 )); then
 			record_path_cleanup "$store_bytes"
 			echo -e "  ${GREEN}✓ Deleted $removed_stores snapshot store(s) (deletion estimate: $(format_bytes "$store_bytes"))${RESET}"
+		else
+			echo -e "${YELLOW}  Nothing was deleted.${RESET}"
+		fi
+	else
+		echo -e "  Skipped."
+	fi
+fi
+
+# ── 47. Cargo — idle target folders ─────────────────────────────────────────
+
+print_header "Cargo — idle target folders"
+
+mapfile -t idle_cargo_targets < <(collect_idle_cargo_targets)
+
+if [[ "${#idle_cargo_targets[@]}" -eq 0 ]]; then
+	if [[ -z "$(running_process_cwds)" || -z "$(running_process_exes)" ]]; then
+		echo -e "${YELLOW}  Could not read running processes from /proc, so a program running"
+		echo -e "  from a build cannot be ruled out. No target folders are offered.${RESET}"
+	else
+		echo -e "  No idle Cargo target folders found."
+	fi
+else
+	echo -e "  Cargo target folders (${#idle_cargo_targets[@]}) not written to in ${CARGO_TARGET_IDLE_DAYS:-30} days:"
+	for d in "${idle_cargo_targets[@]}"; do
+		bundle_note=""
+		# The second glob is a --target build, which adds a <triple>/ level.
+		for bundle in "$d"/*/bundle "$d"/*/*/bundle; do
+			[[ -d "$bundle" ]] && bundle_note=", holds built installers"
+		done
+		# printf: a path is data, and echo -e would expand its backslashes.
+		printf '    - %s  (%s%s)\n' "${d#"$HOME"/}" "$(path_size "$d")" "$bundle_note"
+	done
+	estimated_bytes=$(estimate_deletion_bytes "${idle_cargo_targets[@]}")
+	print_deletion_estimate "$estimated_bytes"
+	echo -e "  Note : Cargo's build output. The next build of each project starts from"
+	echo -e "         scratch. Copy any installer you want to keep out of bundle/ first."
+
+	if confirm "  Delete idle Cargo target folders?"; then
+		removed_targets=0
+		target_bytes=0
+
+		for d in "${idle_cargo_targets[@]}"; do
+			# Asked again right before each deletion: a build or the program itself
+			# may have started while the prompt above sat unanswered.
+			if ! cargo_target_is_idle "$d" "${CARGO_TARGET_IDLE_DAYS:-30}" \
+				|| cargo_target_in_use "$d"; then
+				printf '  Changed since the estimate, left alone: %s\n' "$d"
+				continue
+			fi
+
+			target_size_bytes=$(estimate_deletion_bytes "$d")
+
+			if rm -rf -- "$d"; then
+				removed_targets=$(( removed_targets + 1 ))
+				target_bytes=$(( target_bytes + target_size_bytes ))
+			else
+				printf '  Could not delete completely: %s\n' "$d"
+			fi
+		done
+
+		if (( removed_targets > 0 )); then
+			record_path_cleanup "$target_bytes"
+			echo -e "  ${GREEN}✓ Deleted $removed_targets target folder(s) (deletion estimate: $(format_bytes "$target_bytes"))${RESET}"
 		else
 			echo -e "${YELLOW}  Nothing was deleted.${RESET}"
 		fi

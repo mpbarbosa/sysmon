@@ -46,6 +46,10 @@ _Avoid_: cache target, deletion target, removable item
 A project directory that has had no file modifications in more than 30 days, excluding its `node_modules` subtree. The cache cleanup targets `node_modules` in stale projects to reclaim disk space.
 _Avoid_: old project, inactive project, unused project
 
+**Idle Cargo build**:
+A `target` directory written by Cargo in which no file has been modified for 30 days, and which no running process is using. It is judged by its own files, not by the project around it, so a project that is not stale can still hold one.
+_Avoid_: stale target, old build, stale project (that term is about the project directory)
+
 **Recorded project directory**:
 The working directory a Claude Code session ran in, as stored in the `cwd` field of its own transcript files. It is the only authoritative source for that directory: the state folder's name encodes the same path with every `/` and `.` flattened to `-`, which is not reversible, so the name cannot be read back as a path.
 _Avoid_: project path, folder name, mangled path (acceptable when describing the encoding itself)
